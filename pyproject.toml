@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "freecad-swarm"
+version = "0.1.0"
+description = "Run native FreeCAD Python scripts in parallel through CLI and MCP"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["mcp>=1.30,<2", "pydantic>=2.10,<3", "starlette>=0.27,<2", "uvicorn>=0.31,<1"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering",
+]
+
+[project.scripts]
+freecad-swarm = "freecad_swarm.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/freecad_swarm"]

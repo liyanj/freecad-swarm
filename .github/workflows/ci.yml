@@ -1,0 +1,106 @@
+name: Package and CAD checks
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install uv
+      - run: uv sync --locked
+      - run: uv run --locked freecad-swarm --help
+      - run: uv run --locked python tests/check_run_storage.py
+      - run: uv build
+
+  freecad:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv
+      - run: uv sync --locked
+      - name: Mount FreeCAD 1.1.4
+        run: |
+          asset="FreeCAD_1.1.4-macOS-$(uname -m)-py311.dmg"
+          download="https://github.com/FreeCAD/FreeCAD/releases/download/1.1.4/$asset"
+          curl -fsSL --retry 3 "$download" -o "$RUNNER_TEMP/$asset"
+          expected=$(curl -fsSL --retry 3 "$download-SHA256.txt" | awk 'NR == 1 {print $1}')
+          actual=$(shasum -a 256 "$RUNNER_TEMP/$asset" | awk '{print $1}')
+          test "$actual" = "$expected"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/freecad" "$RUNNER_TEMP/$asset"
+          executable=$(find "$RUNNER_TEMP/freecad" -name freecadcmd -type f -print -quit)
+          test -x "$executable"
+          echo "FREECAD_CMD_PATH=$executable" >> "$GITHUB_ENV"
+      - run: uv run --locked freecad-swarm doctor
+      - name: Run a native script with the CLI
+        run: uv run --locked freecad-swarm --workspace "$RUNNER_TEMP/cli-runs" run examples/native_part.py --document-var doc --object-var body --export step --export stl
+      - run: uv run --locked python tests/check_script_execution.py
+      - run: uv run --locked python tests/check_shared_http.py --with-assembly
+      - name: Check SIGTERM recycles the CAD process group
+        run: |
+          uv run --locked python - <<'PY'
+          import json
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+          from contextlib import suppress
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          with TemporaryDirectory() as temporary:
+              root = Path(temporary)
+              (root / "blocked.py").write_text("""import os, subprocess, time
+          from pathlib import Path
+          child = subprocess.Popen(['/bin/sleep', '30'])
+          Path('worker.tmp').write_text(f'{os.getpid()} {child.pid}', encoding='ascii')
+          Path('worker.tmp').rename('worker.pid')
+          time.sleep(30)
+          """, encoding="utf-8")
+              cli = [sys.executable, "-m", "freecad_swarm", "--workspace", str(root / "runs"),
+                     "run", str(root / "blocked.py"), "--task-id", "stop"]
+              worker = None
+              with subprocess.Popen(cli) as process:
+                  try:
+                      deadline = time.monotonic() + 15
+                      while not (markers := list((root / "runs").glob("*/worker.pid"))):
+                          assert process.poll() is None and time.monotonic() < deadline
+                          time.sleep(0.05)
+                      worker, child = map(int, markers[0].read_text().split())
+                      process.terminate()
+                      assert process.wait(timeout=10) == 143
+                      manifest = markers[0].with_name("result.json")
+                      assert json.loads(manifest.read_text())["status"] == "cancelled"
+                      deadline = time.monotonic() + 5
+                      for pid in (worker, child):
+                          while True:
+                              try:
+                                  os.kill(pid, 0)
+                              except ProcessLookupError:
+                                  break
+                              assert time.monotonic() < deadline, f"Process {pid} survived cancellation"
+                              time.sleep(0.05)
+                  finally:
+                      if process.poll() is None:
+                          process.kill()
+                      if worker is not None:
+                          with suppress(ProcessLookupError):
+                              os.killpg(worker, signal.SIGKILL)
+          PY
